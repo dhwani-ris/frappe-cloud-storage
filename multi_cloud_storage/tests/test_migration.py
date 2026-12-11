@@ -282,6 +282,66 @@ class TestMigration(IntegrationTestCase):
 		self.assertEqual(log.skipped_excluded_extension, 1)
 		self.assertTrue(all(not key.endswith(".cer") for key in fake_backend.uploaded))
 
+	def _process(self, rows, conf_doctypes=None):
+		"""Feed rows straight to _process_row (not the unscoped site-wide sweep), so the
+		test only ever touches the rows it builds."""
+		log = frappe._dict(skipped_kept_local=0, migrated=0, skipped_other=0)
+		fake_backend = FakeBackend()
+		with (
+			patch.object(controller, "get_backend", lambda cfg=None: fake_backend),
+			patch.object(
+				migration.frappe, "get_doc", side_effect=lambda dt, name: SimpleNamespace(name=name)
+			),
+			patch.object(migration, "_migrate_one_file", return_value=True) as migrate_one,
+			patch.dict(frappe.local.conf, {controller.CONF_KEY: conf_doctypes}),
+		):
+			for row in rows:
+				migration._process_row(log, row, _fake_config())
+		return log, [call.args[0] for call in migrate_one.call_args_list]
+
+	def test_kept_local_doctype_is_never_uploaded(self):
+		"""Repost Item Valuation / Prepared Report files are read back from local disk by
+		ERPNext / Frappe, so Upload Local Files must leave them where they are."""
+		rows = [
+			{
+				"name": "F-RIV",
+				"file_url": "/private/files/riv.json.gz",
+				"file_name": "riv.json.gz",
+				"attached_to_doctype": "Repost Item Valuation",
+			},
+			{
+				"name": "F-REPORT",
+				"file_url": "/private/files/report.json.gz",
+				"file_name": "report.json.gz",
+				"attached_to_doctype": "Prepared Report",
+			},
+			{"name": "F-NORMAL", "file_url": "/files/normal.txt", "file_name": "normal.txt"},
+		]
+		log, migrated_docs = self._process(rows)
+		self.assertEqual(log.skipped_kept_local, 2)
+		self.assertEqual(log.migrated, 1)
+		self.assertEqual([doc.name for doc in migrated_docs], ["F-NORMAL"])
+
+	def test_site_config_doctype_is_kept_local_too(self):
+		rows = [
+			{
+				"name": "F-SI",
+				"file_url": "/private/files/invoice.pdf",
+				"file_name": "invoice.pdf",
+				"attached_to_doctype": "Sales Invoice",
+			}
+		]
+		log, migrated_docs = self._process(rows, conf_doctypes=["Sales Invoice"])
+		self.assertEqual(log.skipped_kept_local, 1)
+		self.assertEqual(migrated_docs, [])
+
+	def test_kept_local_count_is_published_and_stored(self):
+		meta = frappe.get_meta("Cloud Storage Migration Log")
+		self.assertEqual(meta.get_field("skipped_kept_local").fieldtype, "Int")
+		with patch.object(migration.frappe, "publish_realtime") as publish:
+			migration._publish_progress(frappe._dict(name="X", skipped_kept_local=3))
+		self.assertEqual(publish.call_args.args[1]["skipped_kept_local"], 3)
+
 	def test_duplicate_run_is_blocked(self):
 		with (
 			patch.object(controller, "get_config", lambda: _fake_config()),

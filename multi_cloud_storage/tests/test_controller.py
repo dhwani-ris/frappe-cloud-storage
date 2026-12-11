@@ -1,7 +1,10 @@
 # Copyright (c) 2026, Bhushan Barbuddhe and contributors
 # For license information, please see license.txt
 
-from unittest.mock import patch
+import gzip
+import os
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -9,6 +12,7 @@ from frappe.tests import IntegrationTestCase
 from multi_cloud_storage import controller
 from multi_cloud_storage.backends.gcs_backend import GCSBackend
 from multi_cloud_storage.backends.s3_backend import S3Backend
+from multi_cloud_storage.overrides.file import CloudFile
 
 
 def _config(provider):
@@ -481,3 +485,159 @@ class TestDecodeKey(IntegrationTestCase):
 	def test_empty_and_none_pass_through(self):
 		self.assertIsNone(controller._decode_key(None))
 		self.assertEqual(controller._decode_key(""), "")
+
+
+class _ByteBackend:
+	"""Keeps uploaded bytes in memory; URLs look like real S3 ones so the app treats them as cloud."""
+
+	def __init__(self):
+		self.objects = {}
+
+	def upload(self, file_path, key, content_type, is_private, file_name=None):
+		with open(file_path, "rb") as f:
+			self.objects[key] = f.read()
+
+	def get_url(self, key, file_name=None, bucket_type="private", as_attachment=False):
+		return f"https://{bucket_type}-bucket.s3.amazonaws.com/{key}?signature=x"
+
+	def get_public_url(self, key):
+		return f"https://public-bucket.s3.amazonaws.com/{key}"
+
+	def fake_get(self, url, timeout=None):
+		key = url.split(".s3.amazonaws.com/", 1)[1].split("?", 1)[0]
+		return SimpleNamespace(content=self.objects[key], raise_for_status=lambda: None)
+
+
+class _CloudFileTestCase(IntegrationTestCase):
+	"""Real File inserts with the after_insert upload hook live, against an in-memory backend."""
+
+	def setUp(self):
+		self.backend = _ByteBackend()
+		patchers = [
+			patch.object(controller, "get_config", return_value=_config("Amazon S3")),
+			patch.object(controller, "get_backend", return_value=self.backend),
+			patch.object(controller.requests, "get", side_effect=self.backend.fake_get),
+			patch.dict(frappe.local.conf, {controller.CONF_KEY: None}),
+		]
+		for patcher in patchers:
+			patcher.start()
+			self.addCleanup(patcher.stop)
+		frappe.db.savepoint("mcs_test")
+		self.addCleanup(frappe.db.rollback, save_point="mcs_test")
+
+	def _file(self, content, attached_to_doctype=None, is_private=1, name="mcs-test.txt", field=None):
+		doc = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": name,
+				"content": content,
+				"is_private": is_private,
+				"attached_to_doctype": attached_to_doctype,
+				"attached_to_name": "MCS-TEST-1" if attached_to_doctype else None,
+				"attached_to_field": field,
+			}
+		).insert(ignore_permissions=True)
+		return frappe.get_doc("File", doc.name)
+
+
+class TestKeptLocalDoctypes(_CloudFileTestCase):
+	"""Attachments that Frappe / ERPNext read back from the local disk are never uploaded."""
+
+	def test_working_files_stay_local_without_any_site_config(self):
+		self.assertEqual(controller.get_ignored_doctypes(), set(controller.ALWAYS_LOCAL_DOCTYPES))
+		self.assertIn("Repost Item Valuation", controller.ALWAYS_LOCAL_DOCTYPES)
+		self.assertIn("Prepared Report", controller.ALWAYS_LOCAL_DOCTYPES)
+
+	def test_site_config_adds_to_the_built_in_list_and_cannot_drop_from_it(self):
+		"""Regression: setting the key used to REPLACE the default, silently dropping Data Import."""
+		with patch.dict(frappe.local.conf, {controller.CONF_KEY: ["Sales Invoice"]}):
+			ignored = controller.get_ignored_doctypes()
+		self.assertTrue({"Sales Invoice", "Data Import", "Repost Item Valuation"} <= ignored)
+		with patch.dict(frappe.local.conf, {controller.CONF_KEY: "Purchase Invoice"}):
+			self.assertIn("Purchase Invoice", controller.get_ignored_doctypes())
+
+	def test_is_kept_local(self):
+		self.assertTrue(controller.is_kept_local("Repost Item Valuation"))
+		self.assertFalse(controller.is_kept_local("Sales Invoice"))
+		self.assertFalse(controller.is_kept_local(None))
+
+	def test_repost_data_file_stays_on_disk_and_round_trips_through_erpnext(self):
+		"""The repost's working file was moved to the cloud, so ERPNext could not read it back
+		and the GL step of every backdated stock repost failed with FileNotFoundError."""
+		try:
+			from erpnext.stock.stock_ledger import get_reposting_data
+		except ImportError:
+			self.skipTest("ERPNext is not installed")
+
+		data = gzip.compress(b'{"affected_transactions": [["Sales Invoice", "SINV-1"]]}')
+		file_doc = self._file(
+			data, attached_to_doctype="Repost Item Valuation", name="riv.json.gz", field="reposting_data_file"
+		)
+		self.assertTrue(file_doc.file_url.startswith("/private/files/"))
+		self.assertTrue(os.path.isfile(file_doc.get_full_path()))
+		self.assertEqual(self.backend.objects, {})
+		self.assertEqual(
+			get_reposting_data(file_doc.file_url).affected_transactions, [["Sales Invoice", "SINV-1"]]
+		)
+
+	def test_site_config_doctype_is_kept_local_on_insert(self):
+		with patch.dict(frappe.local.conf, {controller.CONF_KEY: ["Sales Invoice"]}):
+			file_doc = self._file(b"invoice", attached_to_doctype="Sales Invoice")
+		self.assertTrue(file_doc.file_url.startswith("/private/files/"))
+		self.assertEqual(self.backend.objects, {})
+
+	def test_ordinary_attachment_is_still_uploaded(self):
+		file_doc = self._file(b"invoice", attached_to_doctype="Sales Invoice")
+		self.assertTrue(
+			file_doc.file_url.startswith("/api/method/multi_cloud_storage.controller.generate_file")
+		)
+		self.assertTrue(file_doc.content_hash.startswith(controller.CONTENT_HASH_PRIVATE))
+		self.assertEqual(list(self.backend.objects.values()), [b"invoice"])
+
+
+class TestCloudFileGetContent(_CloudFileTestCase):
+	"""File.get_content() reads files this app moved to the cloud instead of opening a cloud URL as a path."""
+
+	def test_file_extension_is_wired(self):
+		self.assertIn(
+			"multi_cloud_storage.overrides.file.CloudFile",
+			frappe.get_hooks("extend_doctype_class").get("File", []),
+		)
+
+	def test_reads_a_private_cloud_file(self):
+		file_doc = self._file("नमस्ते, hello", attached_to_doctype="Sales Invoice")
+		self.assertIsInstance(file_doc, CloudFile)
+		self.assertEqual(file_doc.get_content(), "नमस्ते, hello")
+
+	def test_reads_a_public_cloud_file(self):
+		file_doc = self._file("public text", attached_to_doctype="Sales Invoice", is_private=0)
+		self.assertTrue(file_doc.file_url.startswith("https://public-bucket.s3.amazonaws.com/"))
+		self.assertEqual(file_doc.get_content(), "public text")
+
+	def test_binary_cloud_file_comes_back_as_bytes(self):
+		data = gzip.compress(b"x" * 100)
+		file_doc = self._file(data, attached_to_doctype="Sales Invoice", name="b.gz")
+		self.assertEqual(file_doc.get_content(encodings=["utf-8"]), data)
+
+	def test_local_files_are_read_from_disk_as_before(self):
+		file_doc = self._file("local", attached_to_doctype="Data Import")
+		self.assertTrue(file_doc.file_url.startswith("/private/files/"))
+		self.assertEqual(file_doc.get_content(), "local")
+		controller.requests.get.assert_not_called()
+
+	def test_cloud_file_without_backend_raises_a_clear_error(self):
+		file_doc = self._file(b"x", attached_to_doctype="Sales Invoice")
+		with patch.object(controller, "get_backend", return_value=None):
+			with self.assertRaises(frappe.ValidationError):
+				file_doc.get_content()
+
+	def test_download_failure_is_raised_not_swallowed(self):
+		file_doc = self._file(b"x", attached_to_doctype="Sales Invoice")
+		failing = SimpleNamespace(content=b"", raise_for_status=MagicMock(side_effect=RuntimeError("403")))
+		with patch.object(controller.requests, "get", return_value=failing):
+			with self.assertRaises(RuntimeError):
+				file_doc.get_content()
+
+	def test_md5_content_hash_of_local_file_is_not_mistaken_for_a_cloud_key(self):
+		doc = frappe._dict(name="F", file_url="/private/files/a.txt", content_hash="0cc175b9c0f1b6a8")
+		self.assertIsNone(controller.get_cloud_file_content(doc))

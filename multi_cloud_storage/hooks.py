@@ -131,6 +131,9 @@ app_license = "mit"
 # Document Events
 # ---------------
 
+# Serve File.get_content() from the cloud for files this app has moved there.
+extend_doctype_class = {"File": ["multi_cloud_storage.overrides.file.CloudFile"]}
+
 doc_events = {
 	"File": {
 		"after_insert": "multi_cloud_storage.controller.file_upload_to_cloud",

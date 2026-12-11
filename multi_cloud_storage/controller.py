@@ -8,12 +8,34 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 import frappe
+import requests
 
 BACKEND_IMPORTS = {
 	"Amazon S3": (".backends.s3_backend", "S3Backend", "boto3"),
 	"Google Cloud Storage": (".backends.gcs_backend", "GCSBackend", "google-cloud-storage"),
 	"Azure Blob Storage": (".backends.azure_backend", "AzureBackend", "azure-storage-blob azure-identity"),
 }
+
+
+CONF_KEY = "ignore_multi_cloud_storage_doctype"
+
+# Attachments that Frappe / ERPNext write and later read back (or rewrite) on the local disk with
+# File.get_content() / File.get_full_path() / open(). Moving them to the cloud breaks the feature
+# that owns them. The costly case was Repost Item Valuation: its reposting_data_file holds the
+# repost's working lists, and once it was uploaded every backdated stock repost re-valued the
+# stock ledger, then failed with FileNotFoundError before re-posting the GL, leaving Cost of
+# Goods Sold at stale values. These are always kept local; the site config key only adds to them.
+ALWAYS_LOCAL_DOCTYPES = (
+	"Prepared Report",  # frappe: gzipped report result
+	"Data Import",  # frappe: import file read from disk
+	"Repost Item Valuation",  # erpnext: reposting_data_file, read and rewritten during a repost
+	"Stock Closing Entry",  # erpnext: gzipped closing balances
+	"Transaction Deletion Record",  # erpnext: CSV read from disk during deletion
+	"Bank Statement Import",  # erpnext: import file read from disk
+	"Chart of Accounts Importer",  # erpnext: import file read from disk
+	"Import Supplier Invoice",  # erpnext: zip file opened from disk
+)
+CLOUD_DOWNLOAD_TIMEOUT = 60
 
 
 def get_config():
@@ -90,6 +112,20 @@ def _is_excluded_extension(file_name, config):
 	if not extensions or not file_name:
 		return False
 	return Path(file_name).suffix.lower() in extensions
+
+
+def get_ignored_doctypes() -> set[str]:
+	"""ALWAYS_LOCAL_DOCTYPES plus the site's ``ignore_multi_cloud_storage_doctype`` (list or one
+	doctype). The setting adds to the built-in list; it can no longer drop entries from it."""
+	configured = frappe.local.conf.get(CONF_KEY) or []
+	if isinstance(configured, str):
+		configured = [configured]
+	return {*ALWAYS_LOCAL_DOCTYPES, *(d for d in configured if isinstance(d, str) and d)}
+
+
+def is_kept_local(attached_to_doctype) -> bool:
+	"""True if attachments of this doctype must never be moved to the cloud."""
+	return bool(attached_to_doctype) and attached_to_doctype in get_ignored_doctypes()
 
 
 CONTENT_HASH_PRIVATE = "private:"
@@ -267,7 +303,7 @@ def resolve_via_hook(raw_reference):
 
 
 def file_upload_to_cloud(doc, method=None):
-	if doc.attached_to_doctype == "Prepared Report":
+	if is_kept_local(doc.attached_to_doctype):
 		return
 	config = get_config()
 	if not config:
@@ -276,9 +312,6 @@ def file_upload_to_cloud(doc, method=None):
 		return
 	backend = get_backend(config)
 	if not backend:
-		return
-	ignore_doctypes = frappe.local.conf.get("ignore_multi_cloud_storage_doctype") or ["Data Import"]
-	if doc.attached_to_doctype in ignore_doctypes:
 		return
 	site_path = frappe.utils.get_site_path()
 	path = doc.file_url
@@ -322,6 +355,34 @@ def delete_from_cloud(doc, method=None):
 	if not key:
 		return
 	backend.delete(key, bucket_type)
+
+
+def get_cloud_file_content(file_doc) -> bytes | None:
+	"""Bytes of a File this app moved to the cloud, or None if the file is not in the cloud.
+
+	Frappe's File.get_content() opens ``file_url`` as a local path, which fails for the URLs this
+	app writes. Cloud files are recognised by their URL plus the ``private:``/``public:`` key this
+	app stores in ``content_hash`` (Frappe itself keeps an MD5 hash there for local files).
+
+	This is a server-side read of a File document the caller already holds, so it goes to the
+	backend directly rather than through generate_file's per-request permission check."""
+	content_hash = file_doc.get("content_hash") or ""
+	if not _is_cloud_file_url(file_doc.get("file_url")) or not content_hash.startswith(
+		(CONTENT_HASH_PRIVATE, CONTENT_HASH_PUBLIC)
+	):
+		return None
+	backend = get_backend()
+	if not backend:
+		frappe.throw(
+			frappe._("File {0} is stored in the cloud, but MultiCloud Storage is not enabled").format(
+				file_doc.name
+			)
+		)
+	key, bucket_type = _parse_content_hash(content_hash)
+	# A signed URL minted by our own backend for our own object; not a user-supplied URL.
+	response = requests.get(backend.get_url(key, None, bucket_type), timeout=CLOUD_DOWNLOAD_TIMEOUT)
+	response.raise_for_status()
+	return response.content
 
 
 def _require_private_file_access(content_hash):

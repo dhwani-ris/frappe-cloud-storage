@@ -158,6 +158,9 @@ def _process_row(log, row, config):
 	if controller._is_excluded_extension(row.get("file_name"), config):
 		log.skipped_excluded_extension = (log.skipped_excluded_extension or 0) + 1
 		return
+	if controller.is_kept_local(row.get("attached_to_doctype")):
+		log.skipped_kept_local = (log.skipped_kept_local or 0) + 1
+		return
 	try:
 		doc = frappe.get_doc("File", row["name"])
 		result = _migrate_one_file(doc, config)
@@ -613,6 +616,7 @@ def _publish_progress(log):
 			"skipped_not_local_url": log.skipped_not_local_url or 0,
 			"skipped_file_not_found": log.skipped_file_not_found or 0,
 			"skipped_excluded_extension": log.skipped_excluded_extension or 0,
+			"skipped_kept_local": log.skipped_kept_local or 0,
 			"skipped_other": log.skipped_other or 0,
 			"objects_indexed": log.objects_indexed or 0,
 			"flagged_for_review": log.flagged_for_review or 0,
